@@ -595,7 +595,7 @@ int32_t XcpTlHandleTransmitQueue(void) {
     const uint32_t outer_loop_sleep_ms = 10; // Sleep time in ms for each outer loop
 #else                                        // Linux
     // Timeout to give the caller a chance to do other heath checking or shutdown the server gracefully
-    const uint32_t max_outer_loops = 100; // Number of outer loops before return
+    const uint32_t max_outer_loops = 10; // Number of outer loops before return
     // Sleep time in ms after burst or queue empty
     const uint32_t outer_loop_sleep_ms = 1; // Sleep time in ms for each outer loop
 #endif
