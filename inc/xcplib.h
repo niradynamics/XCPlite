@@ -19,6 +19,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "xcplib_seed_key.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -54,6 +56,39 @@ bool XcpEthServerStatus(void);
 /// @param out_port Optional out parameter to query the port address used in the server instance.
 /// Pass NULL if not required.
 void XcpEthServerGetInfo(bool *out_is_tcp, uint8_t *out_mac, uint8_t *out_address, uint16_t *out_port);
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+// XCP on CAN server (Linux SocketCAN)
+
+#if defined(__linux__) || defined(XCPLIB_ENABLE_SOCKETCAN)
+
+typedef enum {
+    XCP_CAN_CLASSIC = 0,
+    XCP_CAN_FD = 1
+} tXcpCanMode;
+
+typedef struct {
+    const char *interface_name; // SocketCAN interface, copied during initialization.
+    uint32_t cro_id;            // Master-to-slave command identifier.
+    uint32_t dto_id;            // Slave-to-master response and DAQ identifier.
+    bool cro_extended;          // Use a 29-bit CRO identifier when true.
+    bool dto_extended;          // Use a 29-bit DTO identifier when true.
+    tXcpCanMode mode;
+    uint8_t max_payload_size; // 8 for Classical CAN; 8, 12, 16, 20, 24, 32, 48, or 64 for CAN FD.
+    bool enable_brs;          // Set the CAN FD bitrate-switch flag on transmitted frames.
+} tXcpCanServerConfig;
+
+/// Initialize an XCP server on a preconfigured Linux SocketCAN interface.
+/// Only one Ethernet or CAN server may be active for the XCP singleton.
+bool XcpCanServerInit(const tXcpCanServerConfig *config, uint32_t measurement_queue_size);
+
+/// Shutdown the active XCP on CAN server.
+bool XcpCanServerShutdown(void);
+
+/// Return true while both XCP on CAN worker threads and the CAN socket are healthy.
+bool XcpCanServerStatus(void);
+
+#endif
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 // Calibration segments

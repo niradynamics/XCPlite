@@ -14,7 +14,7 @@ XCP is a measurement and parameter tuning (calibration) protocol commonly used i
 
 XCPlite extends XCP use cases beyond traditional embedded microcontrollers to **modern multicore microprocessors** and SoCs running POSIX-compliant operating systems (Linux, QNX) or real-time operating systems (RTOS) such as ThreadX.
 
-Designed exclusively for **Ethernet transport** (TCP/UDP with jumbo frames), XCPlite solves the challenges of measurement and calibration in systems with true parallelism and multithreading:
+XCPlite supports **Ethernet transport** (TCP/UDP with jumbo frames) and, on Linux, **Classical CAN and CAN FD** through SocketCAN. It solves the challenges of measurement and calibration in systems with true parallelism and multithreading:
 
 - **Thread-safe & lock-free** - Consistent data acquisition and parameter modification across multiple cores
 - **Memory-safe** - Measure and calibrate variables in any storage location: stack, heap, thread-local, and global
@@ -41,6 +41,7 @@ Multiple examples demonstrating different features are available in the [example
 **Start here:**
 - `hello_xcp` - Basic XCP server setup and instrumentation in C
 - `hello_xcp_cpp` - Basic instrumentation in C++
+- `hello_xcp_can` - Linux SocketCAN setup for Classical CAN or CAN FD
 
 **Advanced examples:**
 - `c_demo` - Complex data objects, calibration objects, and page switching

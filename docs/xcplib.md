@@ -262,6 +262,29 @@ XCP must be initialized always, but it may be initialized in inactive mode.
 Calling other XCP API functions without prior initialization may create undefined behaviour.  
 In inactive mode, all XCP and A2L code instrumentation remains passive, disabled with minimal runtime overhead.  
 
+#### Seed and key
+
+After `XcpInit` and before starting the server, call
+`XcpSetSeedKeyProtection(resources)` to enable protection.
+Pass `XCP_SEED_KEY_CAL_PAG`, `XCP_SEED_KEY_DAQ`, or their bitwise OR.
+Each connection starts with the selected resources locked. A valid key unlocks only
+the resource named in its `GET_SEED` request. A rejected key ends the session.
+
+The seed is 16 bytes. It fits in one packet on Ethernet and uses three
+fragments of 6, 6, and 4 bytes on classic CAN. CAN FD can carry the full seed
+in one packet when its configured CTO size is at least 18 bytes. The master
+starts with `GET_SEED` mode 0 and uses mode 1 for any remaining fragments.
+Each response reports the number of bytes remaining before its fragment.
+
+The master XORs each seed byte with `0xFF` and sends the key with `UNLOCK`,
+using as many packets as the seed. Each request's length field gives the number of key bytes
+remaining, including the bytes in that request. The slave checks the complete
+key after the last fragment.
+This algorithm is for testing the protocol exchange. CAL/PAG protection covers
+memory writes and calibration page commands. DAQ protection covers DAQ list
+setup and start/stop commands. Standard memory reads, checksums and A2L file
+uploads remain available with either resource locked. Protection is off by default.
+
 ### 3.1 · XCP on Ethernet Server
 
 #### bool XcpEthServerInit(uint8_t *address, uint16_t port, bool use_tcp, uint32_t measurement\_queue_size)
@@ -293,19 +316,43 @@ All out‑parameters are *optional* and may be passed as `NULL`.
 
 ---
 
-### 3.2 Calibration Segments
+### 3.2 · XCP on CAN Server
+
+Linux builds expose `tXcpCanServerConfig` and the `XcpCanServerInit`, `XcpCanServerShutdown`, and `XcpCanServerStatus` functions. The configuration selects a SocketCAN interface, separate CRO and DTO identifiers, standard or extended identifier formats, and either Classical CAN or CAN FD.
+
+Classical CAN uses an eight-byte maximum payload without bitrate switching. CAN FD accepts maximum payload sizes of 8, 12, 16, 20, 24, 32, 48, or 64 bytes and can set BRS on transmitted frames. The interface must already be configured and up; XCPlite does not configure bitrate, FD timing, link state, or bus recovery.
+
+```c
+tXcpCanServerConfig can = {
+    .interface_name = "can0",
+    .cro_id = 0x555,
+    .dto_id = 0x556,
+    .mode = XCP_CAN_FD,
+    .max_payload_size = 64,
+    .enable_brs = true,
+};
+
+XcpCanServerInit(&can, 16 * 1024);
+A2lInitCan(&can, A2L_MODE_WRITE_ALWAYS | A2L_MODE_AUTO_GROUPS);
+```
+
+Only one CAN or Ethernet transport can own the XCP singleton at a time. Optional CAN broadcast discovery and per-DAQ CAN identifiers are not implemented.
+
+---
+
+### 3.3 Calibration Segments
 
 See function and macro documentation in xcplib.h
 
 ---
 
-### 3.3 Events
+### 3.4 Events
 
 See function and macro documentation in xcplib.h
 
 ---
 
-### 3.4 A2L Generation
+### 3.5 A2L Generation
 
 #### bool A2lInit(const uint8_t *address, uint16_t port, bool use_tcp, uint32_t mode_flags)
 

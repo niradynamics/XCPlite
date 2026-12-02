@@ -46,7 +46,8 @@ SignalGenerator::SignalGenerator(const char *instance_name, const SignalParamete
     // Create an instance of the signal generators calibration segment
     signal_parameters_.CreateA2lTypedefInstance("SignalParametersT", "Signal parameters for the signal generator");
 
-    // Start thread
+    // Register the event before launching the worker to keep event IDs in construction order.
+    XcpCreateEvent(instance_name_, 0, 0);
     thread_ = new std::thread([this]() { Task(); });
 }
 
@@ -65,9 +66,6 @@ void SignalGenerator::Task() {
     double time = 0;
     uint32_t delay_us = 1000;                                        // us
     double start_time = static_cast<double>(clockGetUs()) / 1000000; // time in s since start of the signal generator
-
-    // Create a measurement event with individual name 'instance_name_' for each instance of SignalGenerator
-    DaqCreateEvent_s(instance_name_);
 
     // A2L registration
     // Register the member variable 'value_' of each instance as measurements by using the instance name as a prefix

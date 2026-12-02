@@ -25,12 +25,10 @@
 
 #define XCPTL_TIMEOUT_INFINITE 0xFFFFFFFF // Infinite timeout (blocking mode)
 
-bool XcpTlWaitForTransmitQueueEmpty(uint16_t timeout_ms); // Wait (sleep) until transmit queue is empty, timeout after 1s return false
-int32_t XcpTlHandleTransmitQueue(void);
+bool XcpEthTlWaitForTransmitQueueEmpty(uint16_t timeout_ms); // Wait (sleep) until transmit queue is empty, timeout after 1s return false
+int32_t XcpEthTlHandleTransmitQueue(void);
 
-int XcpTlSend(const uint8_t *data, uint16_t size, const uint8_t *addr, uint16_t port); // Transmit a segment (contains multiple DTO or EVENT transport layer packets)
-void XcpTlSendCrm(const uint8_t *data, uint8_t size);                                  // Transmit a packet (the packet contains a single XCP CRM command response message)
-uint16_t XcpTlGetCtr(void);                                                            // Get the next transmit message counter
+void XcpEthTlSendCrm(const uint8_t *data, uint8_t size); // Transmit a packet (the packet contains a single XCP CRM command response message)
 
 bool XcpEthTlInit(const uint8_t *addr, uint16_t port, bool useTCP, bool blockingRx, tQueueHandle queue_handle); // Start transport layer
 void XcpEthTlShutdown(void);

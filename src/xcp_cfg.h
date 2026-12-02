@@ -268,9 +268,6 @@ xcp-lite >=V1.0.0 for Rust XCPLITE__C_DR:
 #define XCP_CHECKSUM_TYPE XCP_CHECKSUM_TYPE_CRC16CCITT
 // #define XCP_CHECKSUM_TYPE XCP_CHECKSUM_TYPE_ADD44
 
-// Enable seed/key command
-// #define XCP_ENABLE_SEED_KEY
-
 #define XCP_ENABLE_SERV_TEXT // Enable SERV_TEXT events
 
 // Enable GET_ID command support for A2L upload
@@ -292,6 +289,9 @@ xcp-lite >=V1.0.0 for Rust XCPLITE__C_DR:
 // Must be <= 0xFFFE
 // Numbers smaller than 256 will switch to 2 byte transport layer header DAQ_HDR_ODT_DAQB
 #define XCP_MAX_DAQ_COUNT 1024
+
+// Maximum measurement block represented by one ODT entry before transport-specific limits are applied.
+#define XCP_MAX_ODT_ENTRY_SIZE 248
 
 // Static allocated memory for DAQ tables
 // Amount of memory for DAQ tables, each ODT entry (e.g. measurement variable) needs 5 bytes, each DAQ list 12 bytes and

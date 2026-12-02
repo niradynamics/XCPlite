@@ -118,7 +118,12 @@ elseif(CMAKE_C_COMPILER_ID STREQUAL "MSVC")
 endif()
 
 # xcplib sources
-set(xcplib_SOURCES src/xcpAppl.c src/xcpLite.c src/xcpEthServer.c src/xcpEthTl.c src/xcpQueue32.c src/xcpQueue64.c src/a2l.c src/persistence.c src/platform.c)   
+set(xcplib_SOURCES src/xcpAppl.c src/xcpLite.c src/xcpTl.c src/xcpEthServer.c src/xcpEthTl.c src/xcpQueue32.c src/xcpQueue64.c src/a2l.c src/persistence.c src/platform.c)
+
+# Build the SocketCAN backend only where the Linux CAN socket ABI is available.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    list(APPEND xcplib_SOURCES src/xcpCanServer.c)
+endif()
 
 set(PROJECT_ROOT ${CMAKE_CURRENT_LIST_DIR})
 message(STATUS "PROJECT_ROOT is: ${PROJECT_ROOT}")
@@ -127,6 +132,9 @@ message(STATUS "PROJECT_ROOT is: ${PROJECT_ROOT}")
 set_source_files_properties(${xcplib_SOURCES} PROPERTIES LANGUAGE C)
 add_library(xcplib ${xcplib_SOURCES})
 target_include_directories(xcplib PUBLIC "${PROJECT_ROOT}/inc" "${PROJECT_ROOT}/src")
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_compile_definitions(xcplib PUBLIC XCPLIB_ENABLE_SOCKETCAN=1)
+endif()
 
 # Apply compiler-specific flags
 if(COMMON_WARNING_FLAGS)
@@ -195,26 +203,36 @@ add_executable(multi_thread_demo ${multi_thread_demo_SOURCES})
 target_include_directories(multi_thread_demo PUBLIC "${PROJECT_ROOT}/inc")
 target_link_libraries(multi_thread_demo PRIVATE xcplib)
 
-# Example bpf_demo
-set(bpf_demo_SOURCES examples/bpf_demo/src/main.c)   
-set_source_files_properties(${bpf_demo_SOURCES} PROPERTIES LANGUAGE C)
-add_executable(bpf_demo ${bpf_demo_SOURCES})
-target_include_directories(bpf_demo PUBLIC "${PROJECT_ROOT}/inc")
-target_link_libraries(bpf_demo PRIVATE xcplib)
-
-# Add libbpf dependency for Linux builds
+# Add the Linux BPF example only when both its library and development headers exist.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     find_library(LIBBPF_LIBRARY bpf)
-    if(LIBBPF_LIBRARY)
+    find_path(LIBBPF_INCLUDE_DIR bpf/bpf.h)
+    if(LIBBPF_LIBRARY AND LIBBPF_INCLUDE_DIR)
+        add_executable(bpf_demo examples/bpf_demo/src/main.c)
+        target_include_directories(bpf_demo PUBLIC "${PROJECT_ROOT}/inc" "${LIBBPF_INCLUDE_DIR}")
+        target_link_libraries(bpf_demo PRIVATE xcplib)
         target_link_libraries(bpf_demo PRIVATE ${LIBBPF_LIBRARY})
         message(STATUS "Found libbpf: ${LIBBPF_LIBRARY}")
     else()
-        message(WARNING "libbpf not found. BPF functionality will be disabled.")
+        message(STATUS "libbpf development files not found. BPF demo will not be built.")
     endif()
+endif()
+
+# SocketCAN demonstration supporting both Classical CAN and CAN FD at runtime.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(hello_xcp_can examples/hello_xcp_can/src/main.c)
+    target_include_directories(hello_xcp_can PUBLIC "${PROJECT_ROOT}/inc")
+    target_link_libraries(hello_xcp_can PRIVATE xcplib)
 endif()
 
 # Tests
 if(BUILD_TEST)
+    # Exercise seed/key command handling through the transport interface.
+    enable_testing()
+    add_executable(seed_key_test test/seed_key_test.c)
+    target_link_libraries(seed_key_test PRIVATE xcplib)
+    add_test(NAME seed_key_test COMMAND seed_key_test)
+
     # Type detection test (C version)
     add_executable(type_detection_test_c test/type_detection_test/src/main.c test/type_detection_test/src/c_version_test.c)
     target_include_directories(type_detection_test_c PUBLIC "${PROJECT_ROOT}/inc")
@@ -260,7 +278,12 @@ else()
     set_target_properties(cpp_demo PROPERTIES SUFFIX ".out")
     set_target_properties(struct_demo PROPERTIES SUFFIX ".out")
     set_target_properties(multi_thread_demo PROPERTIES SUFFIX ".out")
-    set_target_properties(bpf_demo PROPERTIES SUFFIX ".out")
+    if(TARGET bpf_demo)
+        set_target_properties(bpf_demo PROPERTIES SUFFIX ".out")
+    endif()
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        set_target_properties(hello_xcp_can PROPERTIES SUFFIX ".out")
+    endif()
     
     if(BUILD_TEST)
         set_target_properties(type_detection_test_c PROPERTIES SUFFIX ".out")

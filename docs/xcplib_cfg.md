@@ -124,10 +124,11 @@ This section describes the XCP protocol layer configuration parameters in xcp_cf
 | `XCP_ENABLE_FREEZE_CAL_PAGE` | Enables calibration page freeze functionality (GET/SET_SEGMENT_MODE), required for calibration segment persistence |
 | `XCP_ENABLE_CHECKSUM` | Enables checksum calculation command |
 | `XCP_CHECKSUM_TYPE` | Checksum algorithm type (XCP_CHECKSUM_TYPE_CRC16CCITT or XCP_CHECKSUM_TYPE_ADD44) |
-| `XCP_ENABLE_SEED_KEY` | Enables seed/key security mechanism (commented out by default) |
 | `XCP_ENABLE_SERV_TEXT` | Enables SERV_TEXT events |
 | `XCP_ENABLE_IDT_A2L_UPLOAD` | Enables A2L file upload via XCP (depends on OPTION_ENABLE_A2L_UPLOAD) |
 | `XCP_ENABLE_USER_COMMAND` | Enables user-defined commands for atomic calibration operations |
+
+Configure seed and key protection at runtime with `XcpSetSeedKeyProtection`. See [Seed and key](xcplib.md#seed-and-key).
 
 ### DAQ Features and Parameters
 
@@ -135,6 +136,7 @@ This section describes the XCP protocol layer configuration parameters in xcp_cf
 |-----------|-------------|
 | `XCP_MAX_EVENT_COUNT` | Maximum number of DAQ events. Must be even. Optimizes DAQ list to event association lookup (default: 256) |
 | `XCP_MAX_DAQ_COUNT` | Maximum number of DAQ lists. Must be ≤ 0xFFFE (default: 1024) |
+| `XCP_MAX_ODT_ENTRY_SIZE` | Compile-time maximum ODT entry size before the active transport's DTO limit is applied (default: 248) |
 | `XCP_DAQ_MEM_SIZE` | Static memory allocation for DAQ tables. Each ODT entry needs 5 bytes, each DAQ list 12 bytes, each ODT 8 bytes |
 | `XCP_ENABLE_DAQ_RESUME` | Enables DAQ resume mode functionality |
 | `XCP_ENABLE_DAQ_PRESCALER` | Enables DAQ prescaler (downsampling) |

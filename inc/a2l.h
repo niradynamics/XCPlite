@@ -596,6 +596,12 @@ void A2lCreateMeasurementGroupFromList(const char *name, char *names[], uint32_t
 /// @return true on success, false on failure
 bool A2lInit(const uint8_t *addr, uint16_t port, bool useTCP, uint8_t mode);
 
+#if defined(__linux__) || defined(XCPLIB_ENABLE_SOCKETCAN)
+/// Initialize runtime A2L generation with XCP on CAN/CAN FD transport metadata.
+/// The CAN server must already be active so negotiated CTO/DTO limits match the generated file.
+bool A2lInitCan(const tXcpCanServerConfig *config, uint8_t mode);
+#endif
+
 /// Finish A2L generation
 /// Finalize the A2L file, write the binary persistence file
 bool A2lFinalize(void);

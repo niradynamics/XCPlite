@@ -26,6 +26,7 @@
 #include "xcp.h"       // for CRC_XXX
 #include "xcpLite.h"   // for tXcpDaqLists, XcpXxx, ApplXcpXxx, ...
 #include "xcpQueue.h"
+#include "xcpTl.h"
 #include "xcp_cfg.h"   // for XCP_xxx
 #include "xcptl_cfg.h" // for XCPTL_xxx
 
@@ -61,7 +62,6 @@ static struct {
     tQueueHandle Queue; // Transmit queue handle, used to transmit XCP DTO and EVENT messages
 
     MUTEX CtrMutex; // Transmit queue handler mutex, used to keep the consistency of the message counter
-    uint16_t Ctr;   // Next CRM response message packet counter
 
 #if defined(_WIN) // Windows
     HANDLE queue_event;
@@ -90,6 +90,16 @@ static struct {
 #endif
 
 } gXcpTl;
+
+#ifdef _WIN
+static const uint32_t transmit_interval_ms = 10;
+#else
+static const uint32_t transmit_interval_ms = 1;
+#endif
+
+#if defined(OPTION_DAQ_ASYNC_EVENT) && defined(XCP_ENABLE_DAQ_EVENT_LIST)
+static tXcpEventId gXcpAsyncEvent = XCP_UNDEFINED_EVENT_ID;
+#endif
 
 #if defined(XCPTL_ENABLE_TCP) && defined(XCPTL_ENABLE_UDP)
 #define isTCP() (gXcpTl.ListenSock != INVALID_SOCKET)
@@ -161,7 +171,7 @@ static int XcpEthTlSend(const uint8_t *data, uint16_t size, const uint8_t *addr,
 //------------------------------------------------------------------------------
 
 // Transmit a packet (the packet contains a single XCP CRM command response message)
-void XcpTlSendCrm(const uint8_t *data, uint8_t size) {
+void XcpEthTlSendCrm(const uint8_t *data, uint8_t size) {
     assert(size <= XCPTL_MAX_CTO_SIZE); // Check for buffer overflow
 
     DBG_PRINTF5("XcpEthTlSendCrm: msg_len = %u\n", size);
@@ -171,7 +181,7 @@ void XcpTlSendCrm(const uint8_t *data, uint8_t size) {
     // Build XCP CTO message (ctr+dlc+packet)
     tXcpCtoMessage p;
     p.dlc = size;
-    p.ctr = gXcpTl.Ctr++; // Get next response packet counter
+    p.ctr = XcpTlGetCtr(); // Get next response packet counter
     memcpy(p.packet, data, size);
 
     // Send the packet
@@ -444,7 +454,6 @@ bool XcpEthTlInit(const uint8_t *addr, uint16_t port, bool useTCP, bool blocking
     assert(Queue != NULL);
     gXcpTl.Queue = Queue;
     mutexInit(&gXcpTl.CtrMutex, false, 0);
-    gXcpTl.Ctr = 0; // Reset packet counter
 
     // Initialize transport layer event
 #if defined(_WIN) // Windows
@@ -527,6 +536,10 @@ bool XcpEthTlInit(const uint8_t *addr, uint16_t port, bool useTCP, bool blocking
 
 #endif
 
+#if defined(OPTION_DAQ_ASYNC_EVENT) && defined(XCP_ENABLE_DAQ_EVENT_LIST)
+    // Register the event before the application and the transmit thread start adding events.
+    gXcpAsyncEvent = XcpCreateEvent("async", transmit_interval_ms * CLOCK_TICKS_PER_MS, 0);
+#endif
     return true;
 }
 
@@ -578,7 +591,7 @@ void XcpEthTlGetInfo(bool *isTcp, uint8_t *mac, uint8_t *addr, uint16_t *port) {
 
 // Transmit all completed and fully commited UDP frames
 // Returns number of bytes sent or -1 on error
-int32_t XcpTlHandleTransmitQueue(void) {
+int32_t XcpEthTlHandleTransmitQueue(void) {
 
     // Simply polling transmit queue
     // @@@@ TODO: Optimize efficiency, use a condvar or something like that to wakeup/sleep the transmit thread
@@ -588,25 +601,7 @@ int32_t XcpTlHandleTransmitQueue(void) {
 
     // Burst rate
     const uint32_t max_inner_loops = 1000; // Maximum number of ethernet packets to send in a burst without sleeping
-#ifdef _WIN                                // Windows
-    // Timeout to give the caller a chance to do other heath checking or shutdown the server gracefully
-    const uint32_t max_outer_loops = 10; // Number of outer loops before return
-    // Sleep time in ms after burst or queue empty
-    const uint32_t outer_loop_sleep_ms = 10; // Sleep time in ms for each outer loop
-#else                                        // Linux
-    // Timeout to give the caller a chance to do other heath checking or shutdown the server gracefully
-    const uint32_t max_outer_loops = 10; // Number of outer loops before return
-    // Sleep time in ms after burst or queue empty
-    const uint32_t outer_loop_sleep_ms = 1; // Sleep time in ms for each outer loop
-#endif
-
-// @@@@ TODO: This is too early, when the server is started before A2lInit !!!!!!!!!!!!!
-#if defined(OPTION_DAQ_ASYNC_EVENT) && defined(XCP_ENABLE_DAQ_EVENT_LIST)
-    static tXcpEventId gXcpAsyncEvent = XCP_UNDEFINED_EVENT_ID;
-    if (gXcpAsyncEvent == XCP_UNDEFINED_EVENT_ID) {
-        gXcpAsyncEvent = XcpCreateEvent("async", outer_loop_sleep_ms * CLOCK_TICKS_PER_MS, 0);
-    }
-#endif
+    const uint32_t max_outer_loops = 10; // Return periodically for health checks and shutdown.
 
     int32_t n = 0;      // Number of bytes sent
     bool flush = false; // Flush queue in regular intervals
@@ -618,7 +613,7 @@ int32_t XcpTlHandleTransmitQueue(void) {
             mutexLock(&gXcpTl.CtrMutex);
             uint32_t lost = 0;
             tQueueBuffer queueBuffer = QueuePeek(gXcpTl.Queue, flush, &lost);
-            gXcpTl.Ctr += (uint16_t)lost; // Increase packet counter by lost packets
+            XcpTlAdvanceCtr(lost); // Increase packet counter by lost packets
             uint16_t l = queueBuffer.size;
             const uint8_t *b = queueBuffer.buffer;
             if (b == NULL) {
@@ -651,7 +646,7 @@ int32_t XcpTlHandleTransmitQueue(void) {
             flush = true;
         }
 
-        sleepMs(outer_loop_sleep_ms);
+        sleepMs(transmit_interval_ms);
 #if defined(OPTION_DAQ_ASYNC_EVENT) && defined(XCP_ENABLE_DAQ_EVENT_LIST)
         XcpEvent(gXcpAsyncEvent);
 #endif
@@ -663,7 +658,7 @@ int32_t XcpTlHandleTransmitQueue(void) {
 // Wait (sleep) until transmit queue is empty
 // This function is thread safe, any thread can wait for transmit queue empty
 // Timeout after timeout_ms milliseconds
-bool XcpTlWaitForTransmitQueueEmpty(uint16_t timeout_ms) {
+bool XcpEthTlWaitForTransmitQueueEmpty(uint16_t timeout_ms) {
     DBG_PRINTF5("XcpTlWaitForTransmitQueueEmpty: timeout=%u\n", timeout_ms);
     do {
         sleepMs(20);
@@ -675,8 +670,3 @@ bool XcpTlWaitForTransmitQueueEmpty(uint16_t timeout_ms) {
     } while (QueueLevel(gXcpTl.Queue) != 0);
     return true;
 }
-
-//-------------------------------------------------------------------------------------------------------
-
-// Get the next transmit message counter
-uint16_t XcpTlGetCtr(void) { return gXcpTl.Ctr++; }

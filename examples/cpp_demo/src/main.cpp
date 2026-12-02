@@ -103,21 +103,36 @@ const signal_generator::SignalParametersT kSignalParameters2 = {
 //-----------------------------------------------------------------------------------------------------
 
 // Signal handler for clean shutdown
-static volatile bool running = true;
-static void sig_handler(int sig) { running = false; }
+static volatile sig_atomic_t running = 1;
+static void sig_handler(int sig) { running = 0; }
 
 /* NIRA STUFF */
 enum PROTOCOL {
     UNDEFINED,
     TCP,
-    UDP
+    UDP,
+    CAN
 };
 
 struct RunArguments {
-    enum PROTOCOL protocol;
-    uint16_t port;
-    char xcp_file[1024];
+    enum PROTOCOL protocol = UNDEFINED;
+    uint16_t port = 0;
+    char xcp_file[1024] = {};
+    char can_interface[64] = "can0";
+    uint32_t cro_id = 0x555;
+    uint32_t dto_id = 0x556;
+    bool seed_key = false;
 };
+
+static bool parse_can_id(const char *value, uint32_t *id) {
+    char *end = nullptr;
+    unsigned long parsed = strtoul(value, &end, 0);
+    if (value[0] == '\0' || *end != '\0' || parsed > 0x1FFFFFFFUL) {
+        return false;
+    }
+    *id = static_cast<uint32_t>(parsed);
+    return true;
+}
 
 static bool parse_args(int argc, char *argv[], struct RunArguments* parsed_args) {
     int opt;
@@ -127,11 +142,16 @@ static bool parse_args(int argc, char *argv[], struct RunArguments* parsed_args)
     static struct option long_options[] = {
         {"protocol", required_argument, 0, 'p'},
         {"port",     required_argument, 0, 'P'},
+        {"interface", required_argument, 0, 'i'},
+        {"cro-id", required_argument, 0, 'c'},
+        {"dto-id", required_argument, 0, 'd'},
+        {"file", required_argument, 0, 'f'},
+        {"seed-key", no_argument, 0, 's'},
         {"help",     no_argument,       0, 'h'},
         {0, 0, 0, 0}
     };
 
-    while ((opt = getopt_long(argc, argv, "p:P:f:h", long_options, NULL)) != -1) {
+    while ((opt = getopt_long(argc, argv, "p:P:i:c:d:f:sh", long_options, NULL)) != -1) {
         switch (opt) {
             case 'p': {
                 if (strcasecmp(optarg, "TCP") == 0)
@@ -140,8 +160,11 @@ static bool parse_args(int argc, char *argv[], struct RunArguments* parsed_args)
                 }
                 else if (strcasecmp(optarg, "UDP") == 0) {
                     parsed_args->protocol = UDP;
+                }
+                else if (strcasecmp(optarg, "CAN") == 0) {
+                    parsed_args->protocol = CAN;
                 } else {
-                    fprintf(stderr, "Error: protocol must be TCP or UDP\n");
+                    fprintf(stderr, "Error: protocol must be TCP, UDP, or CAN\n");
                     return false;
                 }
                 break;
@@ -157,14 +180,44 @@ static bool parse_args(int argc, char *argv[], struct RunArguments* parsed_args)
                 break;
             }
 
+            case 'i': {
+                strncpy(parsed_args->can_interface, optarg, sizeof(parsed_args->can_interface) - 1);
+                parsed_args->can_interface[sizeof(parsed_args->can_interface) - 1] = '\0';
+                break;
+            }
+
+            case 'c': {
+                if (!parse_can_id(optarg, &parsed_args->cro_id)) {
+                    fprintf(stderr, "Error: CRO ID must be a valid 11-bit or 29-bit CAN identifier\n");
+                    return false;
+                }
+                break;
+            }
+
+            case 'd': {
+                if (!parse_can_id(optarg, &parsed_args->dto_id)) {
+                    fprintf(stderr, "Error: DTO ID must be a valid 11-bit or 29-bit CAN identifier\n");
+                    return false;
+                }
+                break;
+            }
+
             case 'f': {
                 strncpy(parsed_args->xcp_file, optarg, sizeof(parsed_args->xcp_file) - 1);
                 break;
             }
 
+            case 's':
+                // Enable the built-in seed/key exchange for this run.
+                parsed_args->seed_key = true;
+                break;
+
             case 'h':
             default:
-                printf("Usage: %s --protocol TCP|UDP --port <number> --file <path_to_xcp_data_file>\n", argv[0]);
+                printf("Usage:\n");
+                printf("  %s --protocol TCP|UDP --port <number> [--file <path>] [--seed-key]\n", argv[0]);
+                printf("  %s --protocol CAN [--interface can0] [--cro-id 0x555] [--dto-id 0x556] [--file <path>] [--seed-key]\n", argv[0]);
+                printf("  --seed-key  Lock CAL/PAG and DAQ using the built-in demo algorithm (default off)\n");
                 return false;
         }
     }
@@ -175,8 +228,8 @@ static bool parse_args(int argc, char *argv[], struct RunArguments* parsed_args)
         return false;
     }
 
-    if (port == -1) {
-        fprintf(stderr, "Error: port is required\n");
+    if (parsed_args->protocol != CAN && port == -1) {
+        fprintf(stderr, "Error: port is required for TCP and UDP\n");
         return false;
     }
 
@@ -200,7 +253,7 @@ int main(int argc, char* argv[]) {
         stream.seekg(28+140*400);
     }
 
-    std::cout << "\nXCP on Ethernet cpp_demo C++ xcplib demo\n" << std::endl;
+    std::cout << "\nXCP cpp_demo C++ xcplib demo\n" << std::endl;
     signal(SIGINT, sig_handler);
     signal(SIGTERM, sig_handler);
 
@@ -211,17 +264,61 @@ int main(int argc, char* argv[]) {
     // If XCP is not activated, the server will not start and all XCP instrumentation will be passive with minimal overhead
     XcpInit(OPTION_PROJECT_NAME, OPTION_PROJECT_EPK, true);
 
-    // Initialize the XCP Server
+    // Configure protected resources before starting the transport.
+    if (run_args.seed_key && !XcpSetSeedKeyProtection(XCP_SEED_KEY_CAL_PAG | XCP_SEED_KEY_DAQ)) {
+        std::cerr << "Failed to enable XCP seed and key" << std::endl;
+        return 1;
+    }
+
+    // Initialize either the existing Ethernet server or the Classical CAN server.
     uint8_t addr[4] = OPTION_SERVER_ADDR;
-    if (!XcpEthServerInit(addr, run_args.port, run_args.protocol == TCP, OPTION_QUEUE_SIZE)) {
+#ifdef XCPLIB_ENABLE_SOCKETCAN
+    tXcpCanServerConfig can_config = {};
+#endif
+    bool server_started = false;
+    if (run_args.protocol == CAN) {
+#ifdef XCPLIB_ENABLE_SOCKETCAN
+        can_config.interface_name = run_args.can_interface;
+        can_config.cro_id = run_args.cro_id;
+        can_config.dto_id = run_args.dto_id;
+        can_config.cro_extended = run_args.cro_id > 0x7FF;
+        can_config.dto_extended = run_args.dto_id > 0x7FF;
+        can_config.mode = XCP_CAN_CLASSIC;
+        can_config.max_payload_size = 8;
+        can_config.enable_brs = false;
+        server_started = XcpCanServerInit(&can_config, OPTION_QUEUE_SIZE);
+#else
+        std::cerr << "XCP on CAN requires a Linux SocketCAN build" << std::endl;
+        return 1;
+#endif
+    } else {
+        server_started = XcpEthServerInit(addr, run_args.port, run_args.protocol == TCP, OPTION_QUEUE_SIZE);
+    }
+    if (!server_started) {
         std::cerr << "Failed to initialize XCP server" << std::endl;
         return 1;
     }
 
-    // Enable A2L generation
-    // Set mode to write once to create stable A2L files, this also enables calibration segment persistence and freeze support
-    if (!A2lInit(addr, run_args.port, run_args.protocol == TCP, A2L_MODE_WRITE_ONCE | A2L_MODE_FINALIZE_ON_CONNECT | A2L_MODE_AUTO_GROUPS)) {
+    // Generate transport-correct A2L metadata; CAN always rewrites the file to avoid reusing an Ethernet A2L.
+    bool a2l_initialized;
+    if (run_args.protocol == CAN) {
+#ifdef XCPLIB_ENABLE_SOCKETCAN
+        a2l_initialized = A2lInitCan(&can_config, A2L_MODE_WRITE_ALWAYS | A2L_MODE_FINALIZE_ON_CONNECT | A2L_MODE_AUTO_GROUPS);
+#else
+        a2l_initialized = false;
+#endif
+    } else {
+        a2l_initialized = A2lInit(addr, run_args.port, run_args.protocol == TCP, A2L_MODE_WRITE_ONCE | A2L_MODE_FINALIZE_ON_CONNECT | A2L_MODE_AUTO_GROUPS);
+    }
+    if (!a2l_initialized) {
         std::cerr << "Failed to initialize A2L generator" << std::endl;
+        if (run_args.protocol == CAN) {
+#ifdef XCPLIB_ENABLE_SOCKETCAN
+            XcpCanServerShutdown();
+#endif
+        } else {
+            XcpEthServerShutdown();
+        }
         return 1;
     }
 
@@ -268,12 +365,7 @@ int main(int argc, char* argv[]) {
     signal_generator::SignalGenerator signal_generator_1("SigGen1", &kSignalParameters1);
     signal_generator::SignalGenerator signal_generator_2("SigGen2", &kSignalParameters2);
 
-    // Wait until both worker-thread events exist so the new event is created after them and gets event id 4.
-    while (XcpFindEvent("SigGen1", NULL) == XCP_UNDEFINED_EVENT_ID || XcpFindEvent("SigGen2", NULL) == XCP_UNDEFINED_EVENT_ID) {
-        sleepUs(1000);
-    }
-
-    // Create a dedicated 20 ms event after async, mainloop, SigGen1, and SigGen2.
+    // Create the 20 ms event after mainloop and the two signal generator events.
     mainloop20ms_event = XcpCreateEvent("mainloop20ms", kMainloop20MsEventPeriodNs, 0);
 
     // Register the absolute-addressed measurements on the dedicated 20 ms event.
@@ -374,7 +466,13 @@ int main(int argc, char* argv[]) {
 
     // Cleanup
     XcpDisconnect();
-    XcpEthServerShutdown();
+    if (run_args.protocol == CAN) {
+#ifdef XCPLIB_ENABLE_SOCKETCAN
+        XcpCanServerShutdown();
+#endif
+    } else {
+        XcpEthServerShutdown();
+    }
 
     return 0;
 }

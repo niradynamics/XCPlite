@@ -23,7 +23,6 @@
 |       - Resume is not supported
 |       - Overload indication by event is not supported
 |       - ODT optimization not supported
-|       - Seed & key is not supported
 |       - Flash programming is not supported
 |
 |  For micro-controllers, more features and more transport layers (CAN, FlexRay) are provided
@@ -67,7 +66,8 @@
 #include "persistence.h" // for XcpBinFreezeCalSeg
 #include "platform.h"    // for atomics
 #include "xcp.h"         // XCP protocol definitions
-#include "xcpEthTl.h"    // for transport layer XcpTlWaitForTransmitQueueEmpty and XcpTlSendCrm
+#include "xcpEthTl.h"    // for Ethernet multicast support
+#include "xcpTl.h"       // for transport-neutral XCP packet transmission
 #include "xcpQueue.h"    // for QueueXxx transport queue layer interface
 
 /****************************************************************************/
@@ -104,7 +104,7 @@
 /* Max. size of an object referenced by an ODT entry XCP_MAX_ODT_ENTRY_SIZE may be limited  */
 /* Default 248 */
 #if defined(XCP_MAX_ODT_ENTRY_SIZE)
-#if (XCP_MAX_DTO_ENTRY_SIZE > 255)
+#if (XCP_MAX_ODT_ENTRY_SIZE > 255)
 #error "XCP_MAX_ODT_ENTRY_SIZE too large"
 #endif
 #else
@@ -1455,13 +1455,8 @@ tXcpEventId XcpCreateEvent(const char *name, uint32_t cycleTimeNs, uint8_t prior
 /* Data Acquisition Setup                                                    */
 /****************************************************************************/
 
-// ODT header size is hardcoded to 4 bytes
-// Switch to smaller 2 byte ODT header, if maximum required number of DAQ list is <= 256
-#if XCP_MAX_DAQ_COUNT > 256
-#define ODT_HEADER_SIZE 4 // ODT,align,DAQ_WORD header
-#else
-#define ODT_HEADER_SIZE 2 // ODT,DAQ header
-#endif
+// Select the compact CAN header while preserving Ethernet's larger DAQ-list range.
+static uint16_t XcpGetOdtHeaderSize(void) { return XcpTlGetMaxDaq() <= 256 ? 2 : 4; }
 
 // Timestamp size is hardcoded to 4 bytes
 #define ODT_TIMESTAMP_SIZE 4
@@ -1531,7 +1526,7 @@ static uint8_t XcpAllocDaq(uint16_t daqCount) {
 
     if (gXcp.DaqLists == NULL || gXcp.DaqLists->odt_count != 0 || gXcp.DaqLists->odt_entry_count != 0)
         return CRC_SEQUENCE;
-    if (daqCount == 0 || daqCount > XCP_MAX_DAQ_COUNT)
+    if (daqCount == 0 || daqCount > XcpTlGetMaxDaq())
         return CRC_OUT_OF_RANGE;
 
     // Initialize
@@ -1583,7 +1578,7 @@ static bool XcpAdjustOdtSize(uint16_t daq, uint16_t odt, uint8_t n) {
 
 #ifdef XCP_ENABLE_TEST_CHECKS
     assert(odt >= DaqListFirstOdt(daq));
-    uint16_t max_size = (XCPTL_MAX_DTO_SIZE - ODT_HEADER_SIZE) - ((odt - DaqListFirstOdt(daq)) == 0 ? 4 : 0); // Leave space for ODT header and timestamp in first ODT
+    uint16_t max_size = (XcpTlGetMaxDto() - XcpGetOdtHeaderSize()) - ((odt - DaqListFirstOdt(daq)) == 0 ? 4 : 0); // Leave space for ODT header and timestamp in first ODT
     if (DaqListOdtTable[odt].size > max_size) {
         DBG_PRINTF_ERROR("DAQ %u, ODT %u overflow, max ODT = %u!\n", daq, odt - DaqListFirstOdt(daq), max_size);
         return false;
@@ -1930,7 +1925,8 @@ static void XcpTriggerDaqList_(tQueueHandle queueHandle, uint16_t daq, const uin
 
     // Outer loop
     // Loop over all ODTs of the current DAQ list
-    for (hs = ODT_HEADER_SIZE + ODT_TIMESTAMP_SIZE, odt = DaqListFirstOdt(daq); odt <= DaqListLastOdt(daq); hs = ODT_HEADER_SIZE, odt++) {
+    const uint16_t odt_header_size = XcpGetOdtHeaderSize();
+    for (hs = odt_header_size + ODT_TIMESTAMP_SIZE, odt = DaqListFirstOdt(daq); odt <= DaqListLastOdt(daq); hs = odt_header_size, odt++) {
 
         // Get DTO buffer
         tQueueBuffer queueBuffer = QueueAcquire(queueHandle, DaqListOdtTable[odt].size + hs);
@@ -1951,12 +1947,12 @@ static void XcpTriggerDaqList_(tQueueHandle queueHandle, uint16_t daq, const uin
 
         // ODT header (ODT8,FIL8,DAQ16 or ODT8,DAQ8)
         d0[0] = (uint8_t)(odt - DaqListFirstOdt(daq)); /* Relative odt number as byte*/
-#if ODT_HEADER_SIZE == 4
-        d0[1] = 0xAA; // Align byte
-        *((uint16_t *)&d0[2]) = daq;
-#else
-        d0[1] = (uint8_t)daq;
-#endif
+        if (odt_header_size == 4) {
+            d0[1] = 0xAA; // Align the 16-bit DAQ list identifier.
+            *((uint16_t *)&d0[2]) = daq;
+        } else {
+            d0[1] = (uint8_t)daq;
+        }
 
         // Use MSB of ODT to indicate overruns
 #ifdef XCP_ENABLE_OVERRUN_INDICATION_PID
@@ -1967,11 +1963,11 @@ static void XcpTriggerDaqList_(tQueueHandle queueHandle, uint16_t daq, const uin
 #endif
 
         // Timestamp 32 bit
-        if (hs == ODT_HEADER_SIZE + ODT_TIMESTAMP_SIZE) { // First ODT always has a 32 bit timestamp
+        if (hs == odt_header_size + ODT_TIMESTAMP_SIZE) { // First ODT always has a 32 bit timestamp
 #if ODT_TIMESTAMP_SIZE != 4
 #error "Supports only 32 bit timestamps"
 #endif
-            *((uint32_t *)&d0[ODT_HEADER_SIZE]) = (uint32_t)clock;
+            *((uint32_t *)&d0[odt_header_size]) = (uint32_t)clock;
         }
 
         // Inner loop
@@ -2258,6 +2254,74 @@ void XcpEventExtAt_Var(tXcpEventId event, uint64_t clock, uint8_t count, ...) {
 /* Command Processor                                                        */
 /****************************************************************************/
 
+// Lock all configured resources and discard state from the previous session.
+static void XcpResetProtection(void) {
+    atomic_store_explicit(&gXcp.ProtectionStatus, gXcp.ProtectedResources, memory_order_relaxed);
+    gXcp.SeedResource = 0;
+#ifdef XCP_ENABLE_DYN_ADDRESSING
+    if (gXcp.ProtectedResources != 0)
+        atomic_store_explicit(&gXcp.CmdPending, false, memory_order_release);
+#endif
+}
+
+// Limit each seed or key fragment to the payload space in one CTO.
+static uint8_t XcpSeedKeyChunkSize(uint8_t remaining) {
+    uint16_t capacity = XcpTlGetMaxCto() - XCP_SEED_KEY_HEADER_LEN;
+    return remaining < capacity ? remaining : (uint8_t)capacity;
+}
+
+// Start a fresh 16-byte challenge for the requested resource.
+static void XcpStartSeed(uint8_t resource) {
+    gXcp.SeedResource = resource;
+    gXcp.SeedOffset = 0;
+    gXcp.KeyOffset = 0;
+    gXcp.KeyMismatch = 0;
+
+    // Mix the challenge counter with the byte index to vary the demo seed.
+    ++gXcp.SeedCounter;
+    for (unsigned int i = 0; i < sizeof(gXcp.Seed); ++i)
+        gXcp.Seed[i] = (uint8_t)(gXcp.SeedCounter >> (8u * (i % 4u))) ^ (uint8_t)i;
+}
+
+// Map protected commands to resources. Standard memory reads and checksums remain available.
+static uint8_t XcpCommandResource(uint8_t command, uint8_t request) {
+    switch (command) {
+    case CC_DOWNLOAD:
+    case CC_SHORT_DOWNLOAD:
+    case CC_SET_CAL_PAGE:
+    case CC_GET_CAL_PAGE:
+    case CC_COPY_CAL_PAGE:
+    case CC_GET_PAG_PROCESSOR_INFO:
+    case CC_GET_SEGMENT_INFO:
+    case CC_GET_PAGE_INFO:
+    case CC_SET_SEGMENT_MODE:
+    case CC_GET_SEGMENT_MODE:
+    case CC_USER_CMD:
+        return RM_CAL_PAG;
+    case CC_FREE_DAQ:
+    case CC_ALLOC_DAQ:
+    case CC_ALLOC_ODT:
+    case CC_ALLOC_ODT_ENTRY:
+    case CC_GET_DAQ_LIST_MODE:
+    case CC_SET_DAQ_LIST_MODE:
+    case CC_SET_DAQ_PTR:
+    case CC_WRITE_DAQ:
+    case CC_WRITE_DAQ_MULTIPLE:
+    case CC_START_STOP_DAQ_LIST:
+    case CC_START_STOP_SYNCH:
+        return RM_DAQ;
+    case CC_SET_REQUEST:
+        // SET_REQUEST covers both calibration and DAQ persistence.
+        if (request == SS_STORE_CAL_REQ)
+            return RM_CAL_PAG;
+        if (request == SS_STORE_DAQ_REQ || request == SS_CLEAR_DAQ_REQ)
+            return RM_DAQ;
+        return 0;
+    default:
+        return 0;
+    }
+}
+
 // Stops DAQ and goes to disconnected state
 void XcpDisconnect(void) {
     if (!isStarted())
@@ -2274,6 +2338,7 @@ void XcpDisconnect(void) {
         XcpCalSegPublishAll(true);
 #endif
 
+        XcpResetProtection();
         gXcp.SessionStatus &= (uint16_t)(~SS_CONNECTED);
         ApplXcpDisconnect();
 
@@ -2352,18 +2417,14 @@ static uint8_t XcpAsyncCommand(bool async, const uint32_t *cmdBuf, uint8_t cmdLe
     uint8_t err = 0;
 
     assert(isStarted());
-    assert(CRO_LEN <= XCPTL_MAX_CTO_SIZE);
+    assert(CRO_LEN <= XcpTlGetMaxCto());
 
     // Prepare the default response
     CRM_CMD = PID_RES; /* Response, no error */
     CRM_LEN = 1;       /* Length = 1 */
 
     // CONNECT ?
-#ifdef XCP_ENABLE_PROTOCOL_LAYER_ETH
-    if (CRO_LEN == CRO_CONNECT_LEN && CRO_CMD == CC_CONNECT)
-#else
-    if (CRO_LEN >= CRO_CONNECT_LEN && CRO_CMD == CC_CONNECT)
-#endif
+    if (((XcpTlGetType() == XCP_TRANSPORT_ETH && CRO_LEN == CRO_CONNECT_LEN) || (XcpTlGetType() != XCP_TRANSPORT_ETH && CRO_LEN >= CRO_CONNECT_LEN)) && CRO_CMD == CC_CONNECT)
     {
         uint8_t mode = CRO_CONNECT_MODE;
 #ifdef DBG_LEVEL
@@ -2376,6 +2437,9 @@ static uint8_t XcpAsyncCommand(bool async, const uint32_t *cmdBuf, uint8_t cmdLe
         if (!ApplXcpConnect(mode))
             return CRC_CMD_OK; // Application not ready, ignore
 
+        // Start a new session with every configured resource locked.
+        XcpResetProtection();
+
         // Initialize Session Status
         gXcp.SessionStatus = (SS_INITIALIZED | SS_ACTIVATED | SS_STARTED | SS_CONNECTED | SS_LEGACY_MODE);
 
@@ -2386,8 +2450,8 @@ static uint8_t XcpAsyncCommand(bool async, const uint32_t *cmdBuf, uint8_t cmdLe
         CRM_LEN = CRM_CONNECT_LEN;
         CRM_CONNECT_TRANSPORT_VERSION = (uint8_t)((uint16_t)XCP_TRANSPORT_LAYER_VERSION >> 8); /* Major versions of the XCP Protocol Layer and Transport Layer Specifications. */
         CRM_CONNECT_PROTOCOL_VERSION = (uint8_t)((uint16_t)XCP_PROTOCOL_LAYER_VERSION >> 8);
-        CRM_CONNECT_MAX_CTO_SIZE = XCPTL_MAX_CTO_SIZE;
-        CRM_CONNECT_MAX_DTO_SIZE = XCPTL_MAX_DTO_SIZE;
+        CRM_CONNECT_MAX_CTO_SIZE = (uint8_t)XcpTlGetMaxCto();
+        CRM_CONNECT_MAX_DTO_SIZE = XcpTlGetMaxDto();
         CRM_CONNECT_RESOURCE = RM_DAQ | RM_CAL_PAG;   /* DAQ and CAL supported */
         CRM_CONNECT_COMM_BASIC = CMB_OPTIONAL;        // GET_COMM_MODE_INFO available, byte order Intel, address granularity byte, no server block mode
         assert(*(uint8_t *)&gXcp.SessionStatus == 0); // Intel byte order
@@ -2405,8 +2469,12 @@ static uint8_t XcpAsyncCommand(bool async, const uint32_t *cmdBuf, uint8_t cmdLe
             return CRC_CMD_IGNORED;
         }
 
-        if (CRO_LEN < 1 || CRO_LEN > XCPTL_MAX_CTO_SIZE)
+        if (CRO_LEN < 1 || CRO_LEN > XcpTlGetMaxCto())
             error(CRC_CMD_SYNTAX);
+        // Check protected commands before changing state or queuing asynchronous work.
+        uint8_t protection = (uint8_t)atomic_load_explicit(&gXcp.ProtectionStatus, memory_order_relaxed);
+        if (protection != 0 && (protection & XcpCommandResource(CRO_CMD, CRO_LEN > 1 ? CRO_BYTE(1) : 0)) != 0)
+            error(CRC_ACCESS_LOCKED);
         switch (CRO_CMD) {
 
 #ifdef XCP_ENABLE_USER_COMMAND
@@ -2498,41 +2566,77 @@ static uint8_t XcpAsyncCommand(bool async, const uint32_t *cmdBuf, uint8_t cmdLe
             }
         } break;
 
-/* Not implemented, no gXcp.ProtectionStatus checks */
-#if 0
-#ifdef XCP_ENABLE_SEED_KEY
-          case CC_GET_SEED:
-          {
-             if (CRO_GET_SEED_MODE != 0x00) error(CRC_OUT_OF_RANGE)
-             if ((gXcp.ProtectionStatus & CRO_GET_SEED_RESOURCE) != 0) {  // locked
-                  CRM_GET_SEED_LENGTH = ApplXcpGetSeed(CRO_GET_SEED_RESOURCE, CRM_GET_SEED_DATA);;
-              } else { // unlocked
-                  CRM_GET_SEED_LENGTH = 0; // return 0 if the resource is unprotected
-              }
-              CRM_LEN = CRM_GET_SEED_LEN;
+        case CC_GET_SEED: {
+            if (gXcp.ProtectedResources == 0)
+                error(CRC_CMD_UNKNOWN);
+            if (CRO_LEN < CRO_GET_SEED_LEN || (XcpTlGetType() == XCP_TRANSPORT_ETH && CRO_LEN != CRO_GET_SEED_LEN))
+                error(CRC_CMD_SYNTAX);
+
+            if (CRO_GET_SEED_MODE == 0) {
+                // A new request replaces the previous challenge. Accessible resources return an empty seed.
+                gXcp.SeedResource = 0;
+                uint8_t resource = CRO_GET_SEED_RESOURCE;
+                if (resource != RM_CAL_PAG && resource != RM_DAQ)
+                    error(CRC_OUT_OF_RANGE);
+                if ((protection & resource) == 0) {
+                    CRM_GET_SEED_LENGTH = 0;
+                    CRM_LEN = XCP_SEED_KEY_HEADER_LEN;
+                    break;
+                }
+                XcpStartSeed(resource);
+            } else if (CRO_GET_SEED_MODE == 1) {
+                // Only a challenge with unsent seed bytes can be continued.
+                if (gXcp.SeedResource == 0 || gXcp.SeedOffset == sizeof(gXcp.Seed))
+                    error(CRC_SEQUENCE);
+            } else {
+                error(CRC_OUT_OF_RANGE);
             }
-            break;
- 
-          case CC_UNLOCK:
-            {
-              uint8_t resource = ApplXcpUnlock(CRO_UNLOCK_KEY, CRO_UNLOCK_LENGTH);           
-              if (0x00 == resource) { // Key wrong !, send ERR_ACCESS_LOCKED and go to disconnected state
-                XcpDisconnect();
-                error(CRC_ACCESS_LOCKED)
-              } else {
-                gXcp.ProtectionStatus &= ~resource; // unlock (reset) the appropriate resource protection mask bit
-              }
-              CRM_UNLOCK_PROTECTION = gXcp.ProtectionStatus; // return the current resource protection status
-              CRM_LEN = CRM_UNLOCK_LEN;
+
+            // Advertise the bytes remaining before sending this fragment.
+            uint8_t remaining = sizeof(gXcp.Seed) - gXcp.SeedOffset;
+            uint8_t chunk = XcpSeedKeyChunkSize(remaining);
+            CRM_GET_SEED_LENGTH = remaining;
+            memcpy(CRM_GET_SEED_DATA, &gXcp.Seed[gXcp.SeedOffset], chunk);
+            gXcp.SeedOffset += chunk;
+            CRM_LEN = (uint8_t)(XCP_SEED_KEY_HEADER_LEN + chunk);
+        } break;
+
+        case CC_UNLOCK: {
+            if (gXcp.ProtectedResources == 0)
+                error(CRC_CMD_UNKNOWN);
+            if (CRO_LEN < XCP_SEED_KEY_HEADER_LEN)
+                error(CRC_CMD_SYNTAX);
+
+            // The length field counts all remaining key bytes, while the packet carries one fragment.
+            uint8_t length = CRO_UNLOCK_LENGTH;
+            uint8_t chunk = XcpSeedKeyChunkSize(length);
+            uint8_t available = CRO_LEN - XCP_SEED_KEY_HEADER_LEN;
+            if (length == 0 || chunk > available || (XcpTlGetType() == XCP_TRANSPORT_ETH && chunk != available))
+                error(CRC_CMD_SYNTAX);
+            if (gXcp.SeedResource == 0 || gXcp.SeedOffset != sizeof(gXcp.Seed) || length != sizeof(gXcp.Seed) - gXcp.KeyOffset)
+                error(CRC_SEQUENCE);
+
+            // Track mismatches across fragments and decide only when the complete key has arrived.
+            for (unsigned int i = 0; i < chunk; ++i)
+                gXcp.KeyMismatch |= CRO_UNLOCK_KEY[i] ^ gXcp.Seed[gXcp.KeyOffset + i] ^ 0xFFu;
+            gXcp.KeyOffset += chunk;
+            if (gXcp.KeyOffset == sizeof(gXcp.Seed)) {
+                if (gXcp.KeyMismatch != 0) {
+                    XcpDisconnect();
+                    error(CRC_ACCESS_LOCKED);
+                }
+                protection &= (uint8_t)~gXcp.SeedResource;
+                gXcp.SeedResource = 0;
+                atomic_store_explicit(&gXcp.ProtectionStatus, protection, memory_order_relaxed);
             }
-            break;
-#endif /* XCP_ENABLE_SEED_KEY */
-#endif
+            CRM_UNLOCK_PROTECTION = protection;
+            CRM_LEN = CRM_UNLOCK_LEN;
+        } break;
 
         case CC_GET_STATUS: {
             CRM_LEN = CRM_GET_STATUS_LEN;
             CRM_GET_STATUS_STATUS = (uint8_t)(gXcp.SessionStatus & 0xFF);
-            CRM_GET_STATUS_PROTECTION = 0;
+            CRM_GET_STATUS_PROTECTION = protection;
 #ifdef XCP_ENABLE_DAQ_RESUME
             /* Return the session configuration id */
             CRM_GET_STATUS_CONFIG_ID = gXcp.DaqLists->config_id;
@@ -2626,7 +2730,7 @@ static uint8_t XcpAsyncCommand(bool async, const uint32_t *cmdBuf, uint8_t cmdLe
         case CC_UPLOAD: {
             check_len(CRO_UPLOAD_LEN);
             uint8_t size = CRO_UPLOAD_SIZE;
-            if (size > CRM_UPLOAD_MAX_SIZE)
+            if (size > CRM_UPLOAD_MAX_SIZE || size > XcpTlGetMaxCto() - CRM_UPLOAD_LEN)
                 error(CRC_OUT_OF_RANGE);
 #ifdef XCP_ENABLE_DYN_ADDRESSING
             if (XcpAddrIsDyn(gXcp.MtaExt)) {
@@ -2647,7 +2751,7 @@ static uint8_t XcpAsyncCommand(bool async, const uint32_t *cmdBuf, uint8_t cmdLe
         case CC_SHORT_UPLOAD: {
             check_len(CRO_SHORT_UPLOAD_LEN);
             uint8_t size = CRO_SHORT_UPLOAD_SIZE;
-            if (size > CRM_SHORT_UPLOAD_MAX_SIZE)
+            if (size > CRM_SHORT_UPLOAD_MAX_SIZE || size > XcpTlGetMaxCto() - CRM_SHORT_UPLOAD_LEN)
                 error(CRC_OUT_OF_RANGE);
             if (!async) { // When SHORT_UPLOAD is executed async, MtaXxx was already set
                 check_error(XcpSetMta(CRO_SHORT_UPLOAD_EXT, CRO_SHORT_UPLOAD_ADDR));
@@ -2794,11 +2898,11 @@ static uint8_t XcpAsyncCommand(bool async, const uint32_t *cmdBuf, uint8_t cmdLe
             // DTO identification field type:
             //   DAQ_HDR_ODT_DAQB: Relative ODT number (BYTE), absolute DAQ list number (BYTE)
             //   DAQ_HDR_ODT_FIL_DAQW: Relative ODT number (BYTE), fill byte, absolute DAQ list number (WORD, aligned)
-#if ODT_HEADER_SIZE == 4
-            CRM_GET_DAQ_PROCESSOR_INFO_DAQ_KEY_BYTE = DAQ_HDR_ODT_FIL_DAQW;
-#else
-            CRM_GET_DAQ_PROCESSOR_INFO_DAQ_KEY_BYTE = DAQ_HDR_ODT_DAQB;
-#endif
+            if (XcpGetOdtHeaderSize() == 4) {
+                CRM_GET_DAQ_PROCESSOR_INFO_DAQ_KEY_BYTE = DAQ_HDR_ODT_FIL_DAQW;
+            } else {
+                CRM_GET_DAQ_PROCESSOR_INFO_DAQ_KEY_BYTE = DAQ_HDR_ODT_DAQB;
+            }
 #ifdef XCP_ENABLE_DAQ_ADDREXT
             CRM_GET_DAQ_PROCESSOR_INFO_DAQ_KEY_BYTE |= DAQ_EXT_FREE;
 #else
@@ -2828,8 +2932,11 @@ static uint8_t XcpAsyncCommand(bool async, const uint32_t *cmdBuf, uint8_t cmdLe
             CRM_LEN = CRM_GET_DAQ_RESOLUTION_INFO_LEN;
             CRM_GET_DAQ_RESOLUTION_INFO_GRANULARITY_DAQ = 1;
             CRM_GET_DAQ_RESOLUTION_INFO_GRANULARITY_STIM = 1;
-            CRM_GET_DAQ_RESOLUTION_INFO_MAX_SIZE_DAQ = (uint8_t)XCP_MAX_ODT_ENTRY_SIZE;
-            CRM_GET_DAQ_RESOLUTION_INFO_MAX_SIZE_STIM = (uint8_t)XCP_MAX_ODT_ENTRY_SIZE;
+            uint16_t max_odt_entry_size = XcpTlGetMaxDto() - XcpGetOdtHeaderSize();
+            if (max_odt_entry_size > XCP_MAX_ODT_ENTRY_SIZE)
+                max_odt_entry_size = XCP_MAX_ODT_ENTRY_SIZE;
+            CRM_GET_DAQ_RESOLUTION_INFO_MAX_SIZE_DAQ = (uint8_t)max_odt_entry_size;
+            CRM_GET_DAQ_RESOLUTION_INFO_MAX_SIZE_STIM = (uint8_t)max_odt_entry_size;
 #if ODT_TIMESTAMP_SIZE != 4
 #error "Supports only 32 bit timestamps"
 #endif
@@ -2948,6 +3055,8 @@ static uint8_t XcpAsyncCommand(bool async, const uint32_t *cmdBuf, uint8_t cmdLe
         } break;
 
         case CC_WRITE_DAQ_MULTIPLE: {
+            if (XcpTlGetType() != XCP_TRANSPORT_ETH)
+                error(CRC_CMD_UNKNOWN);
             check_len(CRO_WRITE_DAQ_MULTIPLE_LEN(1));
             uint8_t n = CRO_WRITE_DAQ_MULTIPLE_NODAQ;
             check_len(CRO_WRITE_DAQ_MULTIPLE_LEN(n));
@@ -3028,6 +3137,8 @@ static uint8_t XcpAsyncCommand(bool async, const uint32_t *cmdBuf, uint8_t cmdLe
 
 #if XCP_PROTOCOL_LAYER_VERSION >= 0x0103 && defined(XCP_ENABLE_PROTOCOL_LAYER_ETH)
         case CC_TIME_CORRELATION_PROPERTIES: {
+            if (XcpTlGetType() != XCP_TRANSPORT_ETH)
+                error(CRC_CMD_UNKNOWN);
             check_len(CRO_TIME_SYNCH_PROPERTIES_LEN);
             CRM_LEN = CRM_TIME_SYNCH_PROPERTIES_LEN;
             if ((CRO_TIME_SYNCH_PROPERTIES_SET_PROPERTIES & TIME_SYNCH_SET_PROPERTIES_RESPONSE_FMT) >= 1) { // set extended format
@@ -3114,7 +3225,7 @@ static uint8_t XcpAsyncCommand(bool async, const uint32_t *cmdBuf, uint8_t cmdLe
                     CRM_GET_DAQ_CLOCK_MCAST_TIME = (uint32_t)ApplXcpGetClock64();
                     CRM_GET_DAQ_CLOCK_MCAST_SYNCH_STATE = ApplXcpGetClockState();
 #endif
-                    if (CRM_LEN > XCPTL_MAX_CTO_SIZE)
+                    if (CRM_LEN > XcpTlGetMaxCto())
                         error(CRC_CMD_UNKNOWN); // Extended mode needs enough CTO size
                 } else {                        // Legacy format
                     CRM_LEN = CRM_GET_DAQ_CLOCK_MCAST_LEN;
@@ -3177,7 +3288,7 @@ static uint8_t XcpAsyncCommand(bool async, const uint32_t *cmdBuf, uint8_t cmdLe
                 CRM_GET_DAQ_CLOCK_TIME = (uint32_t)ApplXcpGetClock64();
                 CRM_GET_DAQ_CLOCK_SYNCH_STATE = ApplXcpGetClockState();
 #endif
-                if (CRM_LEN > XCPTL_MAX_CTO_SIZE)
+                if (CRM_LEN > XcpTlGetMaxCto())
                     error(CRC_CMD_UNKNOWN); // Extended mode needs enough CTO size
             } else
 #endif                                                                        // >= 0x0103
@@ -3194,6 +3305,8 @@ static uint8_t XcpAsyncCommand(bool async, const uint32_t *cmdBuf, uint8_t cmdLe
 
             /* Major and minor versions */
             case CC_GET_VERSION:
+                if (XcpTlGetType() != XCP_TRANSPORT_ETH)
+                    error(CRC_CMD_UNKNOWN);
                 CRM_LEN = CRM_GET_VERSION_LEN;
                 CRM_GET_VERSION_RESERVED = 0;
                 CRM_GET_VERSION_PROTOCOL_VERSION_MAJOR = (uint8_t)((uint16_t)XCP_PROTOCOL_LAYER_VERSION >> 8);
@@ -3287,8 +3400,8 @@ void XcpSendEvent(uint8_t evc, const uint8_t *d, uint8_t l) {
     if (!isConnected())
         return;
 
-    assert(l < XCPTL_MAX_CTO_SIZE - 2);
-    if (l >= XCPTL_MAX_CTO_SIZE - 2)
+    assert(l < XcpTlGetMaxCto() - 2);
+    if (l >= XcpTlGetMaxCto() - 2)
         return;
 
     tQueueBuffer queueBuffer = QueueAcquire(gXcp.Queue, l + 2);
@@ -3319,14 +3432,14 @@ void XcpPrint(const char *str) {
     if (!isConnected())
         return;
 
-    uint16_t l = (uint16_t)STRNLEN(str, XCPTL_MAX_CTO_SIZE - 4);
+    uint16_t l = (uint16_t)STRNLEN(str, XcpTlGetMaxCto() - 4);
     tQueueBuffer queueBuffer = QueueAcquire(gXcp.Queue, l + 4);
     uint8_t *crm = queueBuffer.buffer;
     if (crm != NULL) {
         crm[0] = PID_SERV; /* Event */
         crm[1] = 0x01;     /* Eventcode SERV_TEXT */
         uint8_t i;
-        for (i = 0; i < l && i < XCPTL_MAX_CTO_SIZE - 4; i++)
+        for (i = 0; i < l && i < XcpTlGetMaxCto() - 4; i++)
             crm[i + 2] = (uint8_t)str[i];
         crm[i + 2] = '\n';
         crm[i + 3] = 0;
@@ -3430,6 +3543,15 @@ void XcpInit(const char *name, const char *epk, bool activate) {
 #endif
 }
 
+// Configure the resources that each new XCP session starts with locked.
+bool XcpSetSeedKeyProtection(uint8_t resources) {
+    if (!isInitialized() || isStarted() || (resources & ~(RM_CAL_PAG | RM_DAQ)) != 0)
+        return false;
+
+    gXcp.ProtectedResources = resources;
+    return true;
+}
+
 // Start XCP protocol layer
 // Assume the transport layer is running
 void XcpStart(tQueueHandle queueHandle, bool resumeMode) {
@@ -3443,7 +3565,7 @@ void XcpStart(tQueueHandle queueHandle, bool resumeMode) {
     if (DBG_LEVEL >= 3) {
         DBG_PRINT3("Init XCP protocol layer\n");
         DBG_PRINTF3("  Version=%u.%u, MAX_CTO=%u, MAX_DTO=%u, DAQ_MEM=%u, MAX_DAQ=%u, MAX_ODT_ENTRY=%u, MAX_ODT_ENTRYSIZE=%u, %u KiB memory used\n",
-                    XCP_PROTOCOL_LAYER_VERSION >> 8, XCP_PROTOCOL_LAYER_VERSION & 0xFF, XCPTL_MAX_CTO_SIZE, XCPTL_MAX_DTO_SIZE, XCP_DAQ_MEM_SIZE, (1 << sizeof(uint16_t) * 8) - 1,
+                    XCP_PROTOCOL_LAYER_VERSION >> 8, XCP_PROTOCOL_LAYER_VERSION & 0xFF, XcpTlGetMaxCto(), XcpTlGetMaxDto(), XCP_DAQ_MEM_SIZE, XcpTlGetMaxDaq(),
                     (1 << sizeof(uint16_t) * 8) - 1, (1 << (sizeof(uint8_t) * 8)) - 1, (unsigned int)sizeof(gXcp) / 1024);
 
         DBG_PRINT3("  Addressing scheme=" XCP_ADDRESS_MODE "\n");

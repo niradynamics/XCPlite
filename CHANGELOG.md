@@ -43,6 +43,8 @@ void XcpInit(const char *name, const char *epk, bool activate);
 
 
 ### Added
+- Linux SocketCAN transport with runtime-selectable Classical CAN and CAN FD support
+- CAN-specific runtime A2L generation and the `hello_xcp_can` example
 - Absolute or relative calibration parameter segment addressing (`OPTION_CAL_SEGMENTS_ABS` in `main_cfg.h`)
 - More flexible addressing scheme configuration (see `xcp_cfg.h`)
 - Generated A2L file uses the `project_no` identifier to indicate the configured addressing schema (currently ACSDD or CASDD)

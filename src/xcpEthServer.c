@@ -26,6 +26,8 @@
 #include "xcpEthTl.h"  // for tXcpCtoMessage, xcpTlXxxx, xcpEthTlxxx
 #include "xcpLite.h"   // for tXcpDaqLists, XcpXxx, ApplXcpXxx, ...
 #include "xcpQueue.h"
+#include "xcpTl.h"
+#include "xcp_cfg.h"
 #include "xcptl_cfg.h" // for XCPTL_xxx
 
 #if !defined(_WIN) && !defined(_LINUX) && !defined(_MACOS) && !defined(_QNX)
@@ -62,6 +64,16 @@ static struct {
 
 } gXcpServer;
 
+static const tXcpTlCallbacks gXcpEthTlCallbacks = {
+    .type = XCP_TRANSPORT_ETH,
+    .max_cto = XCPTL_MAX_CTO_SIZE,
+    .max_dto = XCPTL_MAX_DTO_SIZE,
+    .max_daq = XCP_MAX_DAQ_COUNT,
+    .send_crm = XcpEthTlSendCrm,
+    .handle_transmit_queue = XcpEthTlHandleTransmitQueue,
+    .wait_for_transmit_queue_empty = XcpEthTlWaitForTransmitQueueEmpty,
+};
+
 // XCP server status
 bool XcpEthServerStatus(void) {
     if (!XcpIsActivated())
@@ -84,6 +96,10 @@ bool XcpEthServerInit(const uint8_t *addr, uint16_t port, bool useTCP, uint32_t 
     // Check if already initialized and running
     if (gXcpServer.isInit) {
         DBG_PRINT_WARNING("XCP server already running!\n");
+        return false;
+    }
+    if (XcpTlIsActive()) {
+        DBG_PRINT_ERROR("Another XCP transport is already running!\n");
         return false;
     }
 
@@ -110,6 +126,14 @@ bool XcpEthServerInit(const uint8_t *addr, uint16_t port, bool useTCP, uint32_t 
     if (!XcpEthTlInit(addr, port, useTCP, true /*blocking rx*/, gXcpServer.TransmitQueue))
         return false;
 
+    // Register Ethernet limits and callbacks before starting the protocol layer.
+    if (!XcpTlRegister(&gXcpEthTlCallbacks)) {
+        XcpEthTlShutdown();
+        QueueDeinit(gXcpServer.TransmitQueue);
+        socketCleanup();
+        return false;
+    }
+
     // Start XCP protocol layer
     XcpStart(gXcpServer.TransmitQueue, false);
 
@@ -135,6 +159,7 @@ bool XcpEthServerShutdown(void) {
         gXcpServer.isInit = false;
         socketCleanup();
         XcpReset();
+        XcpTlUnregister(XCP_TRANSPORT_ETH);
     }
 #else
     // Gracefull termination
@@ -148,6 +173,7 @@ bool XcpEthServerShutdown(void) {
         gXcpServer.isInit = false;
         socketCleanup();
         XcpReset();
+        XcpTlUnregister(XCP_TRANSPORT_ETH);
     }
 #endif
 

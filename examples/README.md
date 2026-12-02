@@ -32,6 +32,28 @@ Defines a function, registers local variables and function parameters and create
 
 Demonstrates how to instrument a member function of a C++ class and how to register and access parameters in C++.  
 
+### hello_xcp_can
+
+Demonstrates the Linux SocketCAN server and CAN-specific A2L generation. The same executable supports Classical CAN and CAN FD. XCPlite binds an interface that is already configured and up; it does not change bus timing or link state.
+
+```bash
+# Create a virtual Classical CAN interface for local development
+sudo ip link add dev vcan0 type vcan
+sudo ip link set dev vcan0 up
+
+# Classical CAN on vcan0 with CRO 0x555 and DTO 0x556
+./hello_xcp_can.out vcan0 classic 0x555 0x556
+
+# Example physical CAN FD interface configuration
+sudo ip link set can0 type can bitrate 500000 dbitrate 2000000 fd on
+sudo ip link set can0 up
+
+# CAN FD on can0, 64-byte payloads, bitrate switching enabled
+./hello_xcp_can.out can0 fd 0x555 0x556 64 1
+```
+
+Only one Ethernet or CAN server can be active for an XCP singleton. For CANape, load the generated `hello_xcp_can.a2l` and select the CAN channel connected to the configured SocketCAN interface.
+
 ### c_demo
 
 Shows more complex data objects (structs, arrays) and calibration objects (axis, maps and curves).  
@@ -45,6 +67,23 @@ Note: If CANAPE_24 is defined in sig_gen.hpp, the lookup table is a nested typed
 Demonstrates the calibration parameter segment RAII wrapper.  
 Demonstrates measurement of member variables and stack variables in class instance member functions.  
 Shows how to create a class with a calibration parameter segment as a member variable.  
+It can run over TCP, UDP, or Classical CAN without changing its measurement and calibration content:
+
+```bash
+./cpp_demo.out --protocol CAN --interface can0 --cro-id 0x555 --dto-id 0x556
+```
+
+CAN identifiers greater than `0x7FF` are automatically treated as 29-bit extended identifiers. Because Classical CAN has limited bandwidth, initially select only a few signals or slower events in the XCP client.
+
+Add `--seed-key` to lock CAL/PAG and DAQ at connection time on any supported transport.
+The option is off by default. The master retrieves the 16-byte seed with one
+`GET_SEED` request on Ethernet or three on classic CAN, XORs each byte with
+`0xFF`, and sends the key with `UNLOCK` using the same number of packets.
+[Seed and key](../docs/xcplib.md#seed-and-key)
+
+```bash
+./cpp_demo.out --protocol TCP --port 5555 --seed-key
+```
 
 ### struct_demo
 

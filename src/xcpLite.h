@@ -23,6 +23,7 @@
 #include "xcp.h"       // for XCP protocol definitions
 #include "xcpQueue.h"  // for tQueueHandle
 #include "xcp_cfg.h"   // for XCP_PROTOCOL_LAYER_VERSION, XCP_ENABLE_...
+#include "xcplib_seed_key.h" // for seed/key configuration
 #include "xcptl_cfg.h" // for XCPTL_MAX_CTO_SIZE
 
 #ifdef __cplusplus
@@ -352,6 +353,16 @@ typedef struct {
 typedef struct {
 
     uint16_t SessionStatus;
+
+    /* Seed/key configuration and the current session's challenge. */
+    uint8_t ProtectedResources;
+    atomic_uint_fast8_t ProtectionStatus;
+    uint8_t SeedResource; // Zero when no challenge is pending.
+    uint8_t SeedOffset;
+    uint8_t KeyOffset;
+    uint8_t KeyMismatch;
+    uint32_t SeedCounter;
+    uint8_t Seed[16];
 
     tXcpCto Crm;    /* response message buffer */
     uint8_t CrmLen; /* RES,ERR message length */

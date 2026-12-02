@@ -26,6 +26,7 @@
 #include "platform.h"    // for platform defines (WIN_, LINUX_, MACOS_) and specific implementation of sockets, clock, thread, mutex
 #include "xcp.h"         // for CRC_XXX
 #include "xcpLite.h"     // for tXcpDaqLists, XcpXxx, ApplXcpXxx, ...
+#include "xcpTl.h"       // for active transport limits and DAQ identification
 #include "xcp_cfg.h"     // for XCP_xxx
 #include "xcptl_cfg.h"   // for XCPTL_xxx
 
@@ -42,6 +43,10 @@
 static bool gA2lUseTCP = false;
 static uint16_t gA2lOptionPort = 5555;
 static uint8_t gA2lOptionBindAddr[4] = {0, 0, 0, 0};
+static bool gA2lUseCan = false;
+#ifdef XCPLIB_ENABLE_SOCKETCAN
+static tXcpCanServerConfig gA2lCanConfig;
+#endif
 static uint8_t gA2lMode = A2L_MODE_WRITE_ALWAYS | A2L_MODE_FINALIZE_ON_CONNECT | A2L_MODE_AUTO_GROUPS;
 static bool gA2lFinalizeOnConnect = true; // Finalize A2L file on connect
 static bool gA2lWriteAlways = true;       // Write A2L file always, even if no changes were made
@@ -201,38 +206,31 @@ static const char *gA2lIfDataProtocolLayer = // Parameter: XCP_PROTOCOL_LAYER_VE
     "OPTIONAL_CMD START_STOP_SYNCH\n"
     "OPTIONAL_CMD START_STOP_DAQ_LIST\n"
     "OPTIONAL_CMD GET_DAQ_CLOCK\n"
-#if XCP_TRANSPORT_LAYER_TYPE == XCP_TRANSPORT_LAYER_ETH
-    "OPTIONAL_CMD WRITE_DAQ_MULTIPLE\n"
-#if XCP_PROTOCOL_LAYER_VERSION >= 0x0103
-    "OPTIONAL_CMD TIME_CORRELATION_PROPERTIES\n"
-//"OPTIONAL_CMD DTO_CTR_PROPERTIES\n"
-#endif
-#if XCP_PROTOCOL_LAYER_VERSION >= 0x0104
-    "OPTIONAL_LEVEL1_CMD GET_VERSION\n"
-#ifdef XCP_ENABLE_PACKED_MODE
-    "OPTIONAL_LEVEL1_CMD SET_DAQ_PACKED_MODE\n"
-    "OPTIONAL_LEVEL1_CMD GET_DAQ_PACKED_MODE\n"
-#endif
-#endif
-#if XCP_PROTOCOL_LAYER_VERSION >= 0x0150
-//"OPTIONAL_LEVEL1_CMD SW_DBG_COMMAND_SPACE\n"
-//"OPTIONAL_LEVEL1_CMD POD_COMMAND_SPACE\n"
-#endif
-#endif // ETH
-    "/end PROTOCOL_LAYER\n"
-
-#if XCP_PROTOCOL_LAYER_VERSION >= 0x0103
-/*
-"/begin TIME_CORRELATION\n" // TIME
-"/end TIME_CORRELATION\n"
-*/
-#endif
     ;
 
+static void A2lCreateProtocolLayer(bool ethernet) {
+    fprintf(gA2lFile, gA2lIfDataProtocolLayer, XCP_PROTOCOL_LAYER_VERSION, XcpTlGetMaxCto(), XcpTlGetMaxDto());
+
+    // Advertise commands that are implemented only by the Ethernet protocol profile.
+    if (ethernet) {
+        fprintf(gA2lFile, "OPTIONAL_CMD WRITE_DAQ_MULTIPLE\n");
+#if XCP_PROTOCOL_LAYER_VERSION >= 0x0103
+        fprintf(gA2lFile, "OPTIONAL_CMD TIME_CORRELATION_PROPERTIES\n");
+#endif
+#if XCP_PROTOCOL_LAYER_VERSION >= 0x0104
+        fprintf(gA2lFile, "OPTIONAL_LEVEL1_CMD GET_VERSION\n");
+#ifdef XCP_ENABLE_PACKED_MODE
+        fprintf(gA2lFile, "OPTIONAL_LEVEL1_CMD SET_DAQ_PACKED_MODE\nOPTIONAL_LEVEL1_CMD GET_DAQ_PACKED_MODE\n");
+#endif
+#endif
+    }
+    fprintf(gA2lFile, "/end PROTOCOL_LAYER\n");
+}
+
 //----------------------------------------------------------------------------------
-static const char *gA2lIfDataBeginDAQ = // Parameter: %u max event, %s timestamp unit
+static const char *gA2lIfDataBeginDAQ = // Parameter: %u max event, identification type, max entry size, %s timestamp unit
     "/begin DAQ\n"
-    "DYNAMIC 0 %u 0 OPTIMISATION_TYPE_DEFAULT ADDRESS_EXTENSION_FREE IDENTIFICATION_FIELD_TYPE_RELATIVE_BYTE GRANULARITY_ODT_ENTRY_SIZE_DAQ_BYTE 0xF8 OVERLOAD_INDICATION_PID"
+    "DYNAMIC 0 %u 0 OPTIMISATION_TYPE_DEFAULT ADDRESS_EXTENSION_FREE %s GRANULARITY_ODT_ENTRY_SIZE_DAQ_BYTE %u OVERLOAD_INDICATION_PID"
 #ifdef XCP_ENABLE_DAQ_PRESCALER
     " PRESCALER_SUPPORTED"
 #endif
@@ -255,6 +253,15 @@ static const char *gA2lIfDataEth = // Parameter: %s TCP or UDP, %04X tl version,
 #endif
     "/end XCP_ON_%s_IP\n" // Transport Layer
     ;
+
+static const char *gA2lIfDataCan =
+    "/begin XCP_ON_CAN\n"
+    " 0x%X\n"
+    " CAN_ID_MASTER 0x%X\n"
+    " CAN_ID_SLAVE 0x%X\n"
+    " MEASUREMENT_SPLIT_ALLOWED\n"
+    "%s"
+    "/end XCP_ON_CAN\n";
 
 //----------------------------------------------------------------------------------
 static const char *const gA2lIfDataEnd = "/end IF_DATA\n\n";
@@ -581,7 +588,11 @@ static void A2lCreate_IF_DATA_DAQ(void) {
     eventCount = eventList != NULL ? eventList->count : 0;
 #endif
 
-    fprintf(gA2lFile, gA2lIfDataBeginDAQ, eventCount, XCP_TIMESTAMP_UNIT_S);
+    const char *identification = XcpTlGetMaxDaq() <= 256 ? "IDENTIFICATION_FIELD_TYPE_RELATIVE_BYTE" : "IDENTIFICATION_FIELD_TYPE_RELATIVE_WORD_ALIGNED";
+    uint16_t max_entry_size = XcpTlGetMaxDto() - (XcpTlGetMaxDaq() <= 256 ? 2 : 4);
+    if (max_entry_size > XCP_MAX_ODT_ENTRY_SIZE)
+        max_entry_size = XCP_MAX_ODT_ENTRY_SIZE;
+    fprintf(gA2lFile, gA2lIfDataBeginDAQ, eventCount, identification, max_entry_size, XCP_TIMESTAMP_UNIT_S);
 
     // Eventlist
 #if defined(XCP_ENABLE_DAQ_EVENT_LIST)
@@ -606,16 +617,16 @@ static void A2lCreate_IF_DATA_DAQ(void) {
     }
 #endif
 
-    fprintf(gA2lFile, gA2lIfDataEndDAQ);
+    fprintf(gA2lFile, "%s", gA2lIfDataEndDAQ);
 }
 
 static void A2lCreate_ETH_IF_DATA(bool useTCP, const uint8_t *addr, uint16_t port) {
     if (gA2lFile != NULL) {
 
-        fprintf(gA2lFile, gA2lIfDataBegin);
+        fprintf(gA2lFile, "%s", gA2lIfDataBegin);
 
         // Protocol Layer info
-        fprintf(gA2lFile, gA2lIfDataProtocolLayer, XCP_PROTOCOL_LAYER_VERSION, XCPTL_MAX_CTO_SIZE, XCPTL_MAX_DTO_SIZE);
+        A2lCreateProtocolLayer(true);
 
         // DAQ info
         A2lCreate_IF_DATA_DAQ();
@@ -634,11 +645,33 @@ static void A2lCreate_ETH_IF_DATA(bool useTCP, const uint8_t *addr, uint16_t por
         char *prot = useTCP ? (char *)"TCP" : (char *)"UDP";
         fprintf(gA2lFile, gA2lIfDataEth, prot, XCP_TRANSPORT_LAYER_VERSION, port, addrs, prot);
 
-        fprintf(gA2lFile, gA2lIfDataEnd);
+        fprintf(gA2lFile, "%s", gA2lIfDataEnd);
 
         DBG_PRINTF3("A2L IF_DATA XCP_ON_%s, ip=%s, port=%u\n", prot, addrs, port);
     }
 }
+
+#ifdef XCPLIB_ENABLE_SOCKETCAN
+static void A2lCreate_CAN_IF_DATA(const tXcpCanServerConfig *config) {
+    if (gA2lFile == NULL)
+        return;
+
+    fprintf(gA2lFile, "%s", gA2lIfDataBegin);
+    A2lCreateProtocolLayer(false);
+    A2lCreate_IF_DATA_DAQ();
+
+    // Encode the extended-ID and CAN-FD flags defined by the XCP AML.
+    uint32_t master_id = config->cro_id | (config->cro_extended ? 0x80000000u : 0u) | (config->mode == XCP_CAN_FD ? 0x40000000u : 0u);
+    uint32_t slave_id = config->dto_id | (config->dto_extended ? 0x80000000u : 0u) | (config->mode == XCP_CAN_FD ? 0x40000000u : 0u);
+    char fd_block[80] = "";
+    if (config->mode == XCP_CAN_FD)
+        SNPRINTF(fd_block, sizeof(fd_block), " /begin CAN_FD\n  MAX_DLC %u\n /end CAN_FD\n", config->max_payload_size);
+    fprintf(gA2lFile, gA2lIfDataCan, XCP_TRANSPORT_LAYER_VERSION, master_id, slave_id, fd_block);
+    fprintf(gA2lFile, "%s", gA2lIfDataEnd);
+
+    DBG_PRINTF3("A2L IF_DATA XCP_ON_CAN, CRO=0x%X, DTO=0x%X\n", config->cro_id, config->dto_id);
+}
+#endif
 
 static void A2lCreateMeasurement_IF_DATA(void) {
     if (gA2lFile != NULL) {
@@ -1619,7 +1652,15 @@ bool A2lFinalize(void) {
         A2lCreate_MOD_PAR();
 
         // Create IF_DATA section with event list and transport layer info
-        A2lCreate_ETH_IF_DATA(gA2lUseTCP, gA2lOptionBindAddr, gA2lOptionPort);
+        // Emit only the transport selected when A2L generation was initialized.
+#ifdef XCPLIB_ENABLE_SOCKETCAN
+        if (gA2lUseCan) {
+            A2lCreate_CAN_IF_DATA(&gA2lCanConfig);
+        } else
+#endif
+        {
+            A2lCreate_ETH_IF_DATA(gA2lUseTCP, gA2lOptionBindAddr, gA2lOptionPort);
+        }
 
         fprintf(gA2lFile, "%s", gA2lFooter);
 
@@ -1661,20 +1702,13 @@ void A2lUnlock(void) {
 }
 
 // Open the A2L file and register the finalize callback
-bool A2lInit(const uint8_t *addr, uint16_t port, bool useTCP, uint8_t mode) {
-
-    assert(addr != NULL);
+static bool A2lInitCommon(uint8_t mode) {
 
     // Check and ignore, if the XCP singleton has not been initialized and activated
     if (!XcpIsActivated()) {
         DBG_PRINT3("A2lInit: XCP is deactivated!\n");
         return true;
     }
-
-    // Save communication parameters
-    memcpy(&gA2lOptionBindAddr, addr, 4);
-    gA2lOptionPort = port;
-    gA2lUseTCP = useTCP;
 
     // Save mode
     gA2lMode = mode;
@@ -1717,5 +1751,29 @@ bool A2lInit(const uint8_t *addr, uint16_t port, bool useTCP, uint8_t mode) {
 
     return true;
 }
+
+bool A2lInit(const uint8_t *addr, uint16_t port, bool useTCP, uint8_t mode) {
+    assert(addr != NULL);
+
+    // Preserve the existing Ethernet A2L API and select Ethernet metadata.
+    memcpy(&gA2lOptionBindAddr, addr, 4);
+    gA2lOptionPort = port;
+    gA2lUseTCP = useTCP;
+    gA2lUseCan = false;
+    return A2lInitCommon(mode);
+}
+
+#ifdef XCPLIB_ENABLE_SOCKETCAN
+bool A2lInitCan(const tXcpCanServerConfig *config, uint8_t mode) {
+    if (config == NULL || XcpTlGetType() != XCP_TRANSPORT_CAN || config->max_payload_size != XcpTlGetMaxCto())
+        return false;
+
+    // Copy scalar CAN metadata; the interface name is not needed in an A2L file.
+    gA2lCanConfig = *config;
+    gA2lCanConfig.interface_name = NULL;
+    gA2lUseCan = true;
+    return A2lInitCommon(mode);
+}
+#endif
 
 #endif // XCP_ENABLE_A2L_GENERATOR

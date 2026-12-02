@@ -34,7 +34,7 @@
 
 #include "dbg_print.h" // for DBG_LEVEL, DBG_PRINT3, DBG_PRINTF4, DBG...
 
-#include "xcpEthTl.h"  // for XcpTlGetCtr
+#include "xcpTl.h"     // for XcpTlGetCtr
 #include "xcptl_cfg.h" // for XCPTL_TRANSPORT_LAYER_HEADER_SIZE, XCPTL_MAX_DTO_SIZE, XCPTL_MAX_SEGMENT_SIZE
 
 // Turn of misaligned atomic access warnings
@@ -691,7 +691,8 @@ tQueueBuffer QueuePeek(tQueueHandle queueHandle, bool flush, uint32_t *packets_l
 
     // This should never fail
     // An committed entry must have a valid length and an XCP ODT in it
-    if (!((ctr == CTR_COMMITTED) && (dlc > 0) && (dlc <= XCPTL_MAX_DTO_SIZE) && (first_entry->data[1] == 0xAA || first_entry->data[0] >= 0xFC))) {
+    if (!((ctr == CTR_COMMITTED) && (dlc > 0) && (dlc <= XCPTL_MAX_DTO_SIZE) &&
+          (XcpTlGetType() == XCP_TRANSPORT_CAN || first_entry->data[1] == 0xAA || first_entry->data[0] >= 0xFC))) {
         DBG_PRINTF_ERROR("QueuePeek initial: inconsistent commit - h=%" PRIu64 ", t=%" PRIu64 ", level=%u, entry: (dlc=0x%04X, ctr=0x%04X, res=0x%02X)\n", head, tail, level, dlc,
                          ctr, first_entry->data[1]);
         assert(false); // Fatal error, corrupt committed state
@@ -747,7 +748,8 @@ tQueueBuffer QueuePeek(tQueueHandle queueHandle, bool flush, uint32_t *packets_l
         }
 
         // Check consistency, this should never fail
-        if (!((ctr == CTR_COMMITTED) && (dlc > 0) && (dlc <= XCPTL_MAX_DTO_SIZE) && (entry->data[1] == 0xAA || entry->data[0] >= 0xFC))) {
+        if (!((ctr == CTR_COMMITTED) && (dlc > 0) && (dlc <= XCPTL_MAX_DTO_SIZE) &&
+              (XcpTlGetType() == XCP_TRANSPORT_CAN || entry->data[1] == 0xAA || entry->data[0] >= 0xFC))) {
             DBG_PRINTF_ERROR("QueuePeek: inconsistent commit - h=%" PRIu64 ", t=%" PRIu64 ", level=%u, entry: (dlc=0x%04X, ctr=0x%04X, res=0x%02X)\n", head, tail, level, dlc, ctr,
                              entry->data[1]);
             assert(false); // Fatal error, corrupt committed state
